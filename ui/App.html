@@ -1,0 +1,954 @@
+<script>
+var state = { assets: [], importPayload: null, importReview: null };
+
+function el(tag, attrs, children) {
+  var node = document.createElement(tag);
+  attrs = attrs || {};
+  Object.keys(attrs).forEach(function (key) {
+    if (key === 'class') node.className = attrs[key];
+    else if (key === 'text') node.textContent = attrs[key] == null ? '' : String(attrs[key]);
+    else if (key.indexOf('on') === 0 && typeof attrs[key] === 'function') node.addEventListener(key.slice(2).toLowerCase(), attrs[key]);
+    else if (attrs[key] !== null && attrs[key] !== undefined && attrs[key] !== false) node.setAttribute(key, attrs[key]);
+  });
+  (children || []).forEach(function (child) {
+    if (child == null || child === false) return;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  });
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function call(name, payload) {
+  return new Promise(function (resolve, reject) {
+    var runner = google.script.run
+      .withSuccessHandler(resolve)
+      .withFailureHandler(function (err) {
+        reject(new Error(err && err.message ? err.message : '操作失敗'));
+      });
+    if (payload === undefined) runner[name]();
+    else runner[name](payload);
+  });
+}
+
+function toast(message) {
+  var node = document.getElementById('toast');
+  node.textContent = message;
+  node.className = 'show';
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(function () { node.className = ''; }, 3600);
+}
+
+function go(hash) {
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+
+function routeParts() {
+  return (location.hash.replace(/^#/, '') || '/').split('/').filter(Boolean);
+}
+
+function masterName(collection, id) {
+  if (!id) return '';
+  var found = (state.masters[collection] || []).filter(function (item) { return item.id === id; })[0];
+  return found ? found.name : '';
+}
+
+function activeMasters(collection, currentId) {
+  return (state.masters[collection] || []).filter(function (item) {
+    return item.active === 'true' || item.id === currentId;
+  });
+}
+
+function optionsFrom(collection, currentId, placeholder) {
+  var options = [{ value: '', label: placeholder || '請選擇' }];
+  activeMasters(collection, currentId).forEach(function (item) {
+    options.push({ value: item.id, label: item.name });
+  });
+  return options;
+}
+
+function displayField(key, value) {
+  if (!value) return '—';
+  if (key === 'status') return (state.labels.status || {})[value] || value;
+  var map = { categoryId: 'categories', companyId: 'companies', locationId: 'locations', departmentId: 'departments' };
+  if (map[key]) return masterName(map[key], value) || value;
+  return value;
+}
+
+function externalLink(url) {
+  if (!/^https?:\/\//i.test(url || '')) return el('span', { text: url || '—' });
+  return el('a', { href: url, target: '_blank', rel: 'noopener', text: url });
+}
+
+function pill(text, kind) {
+  return el('span', { class: 'pill ' + (kind || ''), text: text || '—' });
+}
+
+function formatWhen(value) {
+  return value ? String(value).replace('T', ' ') : '—';
+}
+
+async function refreshSession() {
+  var result = await call('apiBootstrap');
+  if (!result.ok) return;
+  state.user = result.user;
+  state.access = result.access;
+  state.masters = result.masters;
+  state.labels = result.labels;
+  state.pendingCount = result.pendingCount;
+}
+
+function boot() {
+  if (typeof google === 'undefined' || !google.script || !google.script.run) {
+    renderBlocked({ code: 'error', message: '請用已部署的 Apps Script Web App 開啟。' });
+    return;
+  }
+  var app = document.getElementById('app');
+  clear(app);
+  app.appendChild(el('div', { class: 'main' }, [el('p', { text: '正在確認帳號…' })]));
+  call('apiBootstrap').then(function (result) {
+    if (!result.ok) {
+      renderBlocked(result);
+      return;
+    }
+    state.user = result.user;
+    state.access = result.access;
+    state.masters = result.masters;
+    state.labels = result.labels;
+    state.pendingCount = result.pendingCount;
+    renderShell();
+    window.addEventListener('hashchange', route);
+    route();
+  }).catch(function (err) {
+    renderBlocked({ code: 'error', message: err.message });
+  });
+}
+
+function renderBlocked(result) {
+  var message = '無法開啟資產管理。';
+  if (result.code === 'setup') message = '試算表還沒建立。請用擁有者帳號在 Apps Script 編輯器執行 setupSpreadsheet，再重新開啟。';
+  if (result.code === 'noemail') message = '無法取得 Google 帳號。請用個人 Gmail 開啟這個 Web App，並同意授權。';
+  if (result.code === 'forbidden') message = (result.email || '這個帳號') + ' 不在允許清單，或已被停用。請管理者在帳號頁加入。';
+  if (result.code === 'error') message = result.message || message;
+  clear(document.getElementById('app'));
+  document.getElementById('app').appendChild(el('div', { class: 'card blocked' }, [
+    el('h1', { text: '資產管理' }),
+    el('p', { text: message })
+  ]));
+}
+
+function renderShell() {
+  var app = document.getElementById('app');
+  clear(app);
+  var nav = el('nav', { class: 'nav' });
+  [
+    ['/', '清冊'],
+    ['/import', '匯入'],
+    ['/approvals', '待審核'],
+    ['/stocktakes', '盤點'],
+    ['/masters', '主檔']
+  ].forEach(function (item) {
+    nav.appendChild(el('button', {
+      type: 'button',
+      'data-route': item[0],
+      text: item[1],
+      onclick: function () { go('#' + item[0]); }
+    }));
+  });
+  if (state.access.manageUsers) {
+    nav.appendChild(el('button', { type: 'button', 'data-route': '/accounts', text: '帳號', onclick: function () { go('#/accounts'); } }));
+  }
+  var shell = el('div', { class: 'shell' }, [
+    el('aside', { class: 'side' }, [
+      el('div', { class: 'brand' }, ['資產管理', el('small', { text: '清冊只由系統寫入' })]),
+      nav,
+      el('div', { class: 'who', text: state.user.name + ' · ' + state.user.roleLabel + '\n' + state.user.email })
+    ]),
+    el('main', { class: 'main', id: 'main' })
+  ]);
+  app.appendChild(shell);
+}
+
+function markNav() {
+  var parts = routeParts();
+  var current = '/' + (parts[0] || '');
+  if (current === '/') current = '/';
+  document.querySelectorAll('.nav button').forEach(function (button) {
+    button.classList.toggle('active', button.getAttribute('data-route') === current);
+  });
+  var approval = document.querySelector('.nav button[data-route="/approvals"]');
+  if (approval) {
+    approval.textContent = '';
+    approval.appendChild(document.createTextNode('待審核'));
+    if (state.pendingCount) approval.appendChild(el('span', { class: 'badge', text: String(state.pendingCount) }));
+  }
+}
+
+function route() {
+  markNav();
+  var parts = routeParts();
+  var main = document.getElementById('main');
+  clear(main);
+  main.appendChild(el('p', { class: 'muted', text: '讀取中…' }));
+  var task;
+  if (!parts.length) task = renderList();
+  else if (parts[0] === 'new') task = renderAssetForm(null);
+  else if (parts[0] === 'import') task = renderImport();
+  else if (parts[0] === 'approvals') task = renderApprovals();
+  else if (parts[0] === 'stocktakes' && parts[1]) task = renderStocktake(parts[1]);
+  else if (parts[0] === 'stocktakes') task = renderStocktakes();
+  else if (parts[0] === 'accounts') task = renderAccounts();
+  else if (parts[0] === 'masters') task = renderMasters();
+  else if (parts[0] === 'asset' && parts[2] === 'edit') task = renderAssetEditor(parts[1]);
+  else if (parts[0] === 'asset') task = renderDetail(parts[1]);
+  else task = renderList();
+  Promise.resolve(task).catch(function (err) {
+    clear(main);
+    main.appendChild(el('p', { class: 'error', text: err.message }));
+  });
+}
+
+function page(title, extra, body) {
+  var main = document.getElementById('main');
+  clear(main);
+  main.appendChild(el('div', { class: 'page-head' }, [
+    el('div', {}, [el('h1', { text: title })]),
+    el('div', { class: 'row' }, extra || [])
+  ]));
+  body.forEach(function (node) { main.appendChild(node); });
+}
+
+function input(name, value, placeholder) {
+  return el('input', { name: name, value: value || '', placeholder: placeholder || '' });
+}
+
+function selectBox(name, options, value) {
+  var select = el('select', { name: name });
+  options.forEach(function (option) {
+    var node = el('option', { value: option.value, text: option.label });
+    if (String(option.value) === String(value || '')) node.selected = true;
+    select.appendChild(node);
+  });
+  return select;
+}
+
+function field(label, control, wide) {
+  return el('label', { class: 'field' + (wide ? ' wide' : '') }, [el('span', { text: label }), control]);
+}
+
+function formValues(form) {
+  var data = {};
+  form.querySelectorAll('input, select, textarea').forEach(function (element) {
+    if (!element.name) return;
+    data[element.name] = element.type === 'checkbox' ? element.checked : element.value;
+  });
+  return data;
+}
+
+async function ensureMaster(type, selectedId, newName, companyId) {
+  var name = (newName || '').trim();
+  if (!name) return selectedId;
+  var created = await call('apiSaveMaster', { type: type, name: name, companyId: companyId || '' });
+  await refreshSession();
+  markNav();
+  return created.id;
+}
+
+async function renderList() {
+  state.assets = await call('apiListAssets');
+  var filters = el('div', { class: 'filters card' });
+  var company = selectBox('companyId', optionsFrom('companies', '', '全部公司'));
+  var category = selectBox('categoryId', optionsFrom('categories', '', '全部類別'));
+  var department = selectBox('departmentId', optionsFrom('departments', '', '全部部門'));
+  var location = selectBox('locationId', optionsFrom('locations', '', '全部位置'));
+  var status = selectBox('status', [{ value: '', label: '全部狀態' }].concat(Object.keys(state.labels.status).map(function (key) {
+    return { value: key, label: state.labels.status[key] };
+  })));
+  var custodians = [];
+  state.assets.forEach(function (asset) {
+    if (asset.custodianName && custodians.indexOf(asset.custodianName) === -1) custodians.push(asset.custodianName);
+  });
+  custodians.sort();
+  var custodian = selectBox('custodianName', [{ value: '', label: '全部保管人' }].concat(custodians.map(function (name) {
+    return { value: name, label: name };
+  })));
+  var query = input('q', '', '編號、名稱或序號');
+  var closed = el('input', { type: 'checkbox', name: 'closed' });
+  filters.appendChild(field('公司', company));
+  filters.appendChild(field('類別', category));
+  filters.appendChild(field('部門', department));
+  filters.appendChild(field('位置', location));
+  filters.appendChild(field('保管人', custodian));
+  filters.appendChild(field('狀態', status));
+  filters.appendChild(field('搜尋', query));
+  filters.appendChild(el('label', { class: 'check' }, [closed, '顯示已報廢與已作廢']));
+  var tableHost = el('div', { class: 'card scroll' });
+  var buttons = [el('button', { class: 'btn', type: 'button', text: '新增資產', onclick: function () { go('#/new'); } })];
+  if (state.access.export) {
+    buttons.push(el('button', { class: 'btn-ghost', type: 'button', text: '匯出清冊', onclick: function () { exportCsv('apiExportAssets', '資產清冊.csv'); } }));
+    buttons.push(el('button', { class: 'btn-ghost', type: 'button', text: '匯出異動', onclick: function () { exportCsv('apiExportMovements', '異動紀錄.csv'); } }));
+  }
+  page('資產清冊', buttons, [filters, tableHost]);
+  function draw() {
+    var data = formValues(filters);
+    var text = data.q.trim().toLowerCase();
+    var rows = state.assets.filter(function (asset) {
+      if (!data.closed && (asset.status === 'scrapped' || asset.status === 'voided')) return false;
+      if (data.companyId && asset.companyId !== data.companyId) return false;
+      if (data.categoryId && asset.categoryId !== data.categoryId) return false;
+      if (data.departmentId && asset.departmentId !== data.departmentId) return false;
+      if (data.locationId && asset.locationId !== data.locationId) return false;
+      if (data.custodianName && asset.custodianName !== data.custodianName) return false;
+      if (data.status && asset.status !== data.status) return false;
+      if (!text) return true;
+      return [asset.assetId, asset.name, asset.serialNo].join(' ').toLowerCase().indexOf(text) !== -1;
+    });
+    clear(tableHost);
+    if (!rows.length) {
+      tableHost.appendChild(el('p', { class: 'empty', text: '沒有符合的資產' }));
+      return;
+    }
+    var body = el('tbody');
+    rows.forEach(function (asset) {
+      body.appendChild(el('tr', { class: 'clickable', onclick: function () { go('#/asset/' + asset.assetId); } }, [
+        el('td', { text: asset.assetId }),
+        el('td', { text: asset.name }),
+        el('td', { text: asset.categoryName }),
+        el('td', { text: asset.companyName }),
+        el('td', { text: asset.locationName }),
+        el('td', { text: asset.departmentName || '—' }),
+        el('td', { text: asset.custodianName || '—' }),
+        el('td', {}, [pill(asset.statusLabel, asset.status)])
+      ]));
+    });
+    tableHost.appendChild(el('table', {}, [
+      el('thead', {}, [el('tr', {}, ['編號', '名稱', '類別', '公司', '位置', '部門', '保管人', '狀態'].map(function (label) {
+        return el('th', { text: label });
+      }))]),
+      body
+    ]));
+  }
+  filters.addEventListener('input', draw);
+  filters.addEventListener('change', draw);
+  draw();
+}
+
+async function exportCsv(apiName, filename) {
+  try {
+    var csv = await call(apiName);
+    var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var link = el('a', { href: url, download: filename });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function assetFields(asset) {
+  return [
+    ['資產編號', asset.assetId],
+    ['狀態', asset.statusLabel],
+    ['類別', asset.categoryName],
+    ['所屬公司', asset.companyName],
+    ['目前位置', asset.locationName],
+    ['使用部門', asset.departmentName || '—'],
+    ['保管人', asset.custodianName || '—'],
+    ['領用日期', asset.issuedAt || '—'],
+    ['品牌', asset.brand || '—'],
+    ['型號', asset.model || '—'],
+    ['規格', asset.spec || '—'],
+    ['設備序號', asset.serialNo || '—'],
+    ['購入日期', asset.purchaseDate || '—'],
+    ['購入金額', asset.purchaseAmount || '—'],
+    ['保固到期日', asset.warrantyUntil || '—'],
+    ['備註', asset.note || '—']
+  ];
+}
+
+async function renderDetail(assetId) {
+  var data = await call('apiGetAsset', assetId);
+  var asset = data.asset;
+  var actions = el('div', { class: 'row' });
+  actionList(asset).forEach(function (action) {
+    actions.appendChild(el('button', {
+      class: action === 'scrap' || action === 'void' ? 'btn-danger' : 'btn',
+      type: 'button',
+      text: actionLabel(action),
+      onclick: function () {
+        if (action === 'edit') go('#/asset/' + asset.assetId + '/edit');
+        else openMove(asset, action);
+      }
+    }));
+  });
+  var facts = el('dl', { class: 'facts' });
+  assetFields(asset).forEach(function (pair) {
+    facts.appendChild(el('dt', { text: pair[0] }));
+    facts.appendChild(el('dd', { text: pair[1] }));
+  });
+  if (asset.attachmentUrl) {
+    facts.appendChild(el('dt', { text: '照片或憑證' }));
+    facts.appendChild(el('dd', {}, [externalLink(asset.attachmentUrl)]));
+  }
+  var timeline = el('div', { class: 'timeline' });
+  if (!data.movements.length) timeline.appendChild(el('p', { class: 'muted', text: '還沒有異動紀錄' }));
+  data.movements.forEach(function (movement) {
+    var diffs = el('table', { class: 'diff' });
+    Object.keys(state.labels.field).forEach(function (key) {
+      var before = (movement.before || {})[key] || '';
+      var after = (movement.after || {})[key] || '';
+      if (String(before) === String(after)) return;
+      diffs.appendChild(el('tr', {}, [
+        el('td', { text: state.labels.field[key] }),
+        el('td', { text: displayField(key, before) }),
+        el('td', { text: '→ ' + displayField(key, after) })
+      ]));
+    });
+    timeline.appendChild(el('div', { class: 'event' }, [
+      el('strong', { text: movement.typeLabel }),
+      el('div', { class: 'muted', text: formatWhen(movement.at) + ' · ' + movement.operatorEmail + (movement.reason ? ' · ' + movement.reason : '') }),
+      diffs
+    ]));
+  });
+  page(asset.assetId + ' ' + asset.name, [actions], [
+    el('div', { class: 'grid' }, [
+      el('section', { class: 'card' }, [el('h2', { text: '目前資料' }), facts]),
+      el('section', { class: 'card' }, [el('h2', { text: '異動紀錄' }), timeline])
+    ])
+  ]);
+}
+
+function actionList(asset) {
+  var list = [];
+  if (asset.status === 'in_stock') list = ['issue', 'repair_out', 'scrap', 'void'];
+  else if (asset.status === 'in_use') list = ['return', 'transfer', 'repair_out', 'scrap', 'void'];
+  else if (asset.status === 'in_repair') list = ['repair_in', 'scrap'];
+  if (state.access.update && ['in_stock', 'in_use', 'in_repair'].indexOf(asset.status) !== -1) list.push('edit');
+  return list;
+}
+
+function actionLabel(action) {
+  return {
+    issue: '領用', return: '歸還', transfer: '移轉', repair_out: '送修', repair_in: '修畢',
+    scrap: '申請報廢', void: '申請作廢', edit: '編輯基本資料'
+  }[action];
+}
+
+function openMove(asset, action) {
+  var fields = [];
+  if (action === 'issue' || action === 'transfer') {
+    fields.push(field('使用部門', selectBox('departmentId', optionsFrom('departments', asset.departmentId), action === 'transfer' ? asset.departmentId : '')));
+    fields.push(field('或新增部門', input('newDepartment', '', '留空則使用上面的部門')));
+    fields.push(field('保管人', input('custodianName', action === 'transfer' ? asset.custodianName : '')));
+  }
+  if (action === 'transfer') {
+    fields.unshift(field('目前位置', selectBox('locationId', optionsFrom('locations', asset.locationId), asset.locationId)));
+    fields.splice(1, 0, field('或新增位置', input('newLocation', '')));
+  }
+  if (action === 'issue') fields.push(field('領用日期', input('issuedAt', '', '2026-03-01 或 115.03.01')));
+  if (action === 'repair_out' || action === 'scrap' || action === 'void') {
+    fields.push(field(action === 'repair_out' ? '送修地點或原因' : '原因', el('textarea', { name: 'reason' })));
+  }
+  if (action === 'return') fields.push(el('p', { text: '歸還後會清空部門、保管人與領用日期，位置維持不變。' }));
+  if (action === 'repair_in') fields.push(el('p', { text: '若仍有保管人，狀態會回到使用中；否則回到在庫。' }));
+  openForm(actionLabel(action), fields, '送出', async function (data) {
+    var payload = { assetId: asset.assetId, reason: data.reason || '' };
+    if (action === 'issue' || action === 'transfer') {
+      payload.departmentId = await ensureMaster('department', data.departmentId, data.newDepartment, asset.companyId);
+      payload.custodianName = data.custodianName;
+    }
+    if (action === 'transfer') payload.locationId = await ensureMaster('location', data.locationId, data.newLocation);
+    if (action === 'issue') payload.issuedAt = data.issuedAt;
+    var api = { issue: 'apiIssue', return: 'apiReturnAsset', transfer: 'apiTransfer', repair_out: 'apiRepairOut', repair_in: 'apiRepairIn', scrap: 'apiRequestScrap', void: 'apiRequestVoid' }[action];
+    await call(api, payload);
+    closeDialog();
+    await refreshSession();
+    toast('已登記' + actionLabel(action));
+    go('#/asset/' + asset.assetId);
+  });
+}
+
+function openForm(title, fields, submitLabel, onSubmit) {
+  var form = el('form', { class: 'dialog card' });
+  form.appendChild(el('h2', { text: title }));
+  fields.forEach(function (node) { form.appendChild(node); });
+  var error = el('p', { class: 'error', text: '' });
+  form.appendChild(error);
+  var buttons = el('div', { class: 'row' }, [
+    el('button', { class: 'btn', type: 'submit', text: submitLabel }),
+    el('button', { class: 'btn-ghost', type: 'button', text: '取消', onclick: closeDialog })
+  ]);
+  form.appendChild(buttons);
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    Promise.resolve(onSubmit(formValues(form))).catch(function (err) {
+      error.textContent = err.message;
+      submit.disabled = false;
+    });
+  });
+  var back = el('div', { class: 'modal-back', onclick: function (event) { if (event.target === back) closeDialog(); } }, [form]);
+  form.addEventListener('click', function (event) { event.stopPropagation(); });
+  document.body.appendChild(back);
+  state.dialog = back;
+}
+
+function closeDialog() {
+  if (state.dialog) state.dialog.remove();
+  state.dialog = null;
+}
+
+async function renderAssetEditor(assetId) {
+  var data = await call('apiGetAsset', assetId);
+  await renderAssetForm(data.asset);
+}
+
+async function renderAssetForm(asset) {
+  var editing = !!asset;
+  var form = el('form', { class: 'card' });
+  form.appendChild(field('資產名稱', input('name', editing ? asset.name : '')));
+  form.appendChild(field('類別', selectBox('categoryId', optionsFrom('categories', editing ? asset.categoryId : ''), editing ? asset.categoryId : '')));
+  form.appendChild(field('或新增類別', input('newCategory', '')));
+  form.appendChild(field('所屬公司', selectBox('companyId', optionsFrom('companies', editing ? asset.companyId : ''), editing ? asset.companyId : 'co0001')));
+  form.appendChild(field('或新增公司', input('newCompany', '')));
+  if (!editing) {
+    form.appendChild(field('目前位置', selectBox('locationId', optionsFrom('locations'), '')));
+    form.appendChild(field('或新增位置', input('newLocation', '')));
+  } else {
+    form.appendChild(el('p', { class: 'muted', text: '位置、部門、保管人與狀態請用領用、歸還或移轉登記。' }));
+  }
+  form.appendChild(field('品牌', input('brand', editing ? asset.brand : '')));
+  form.appendChild(field('型號', input('model', editing ? asset.model : '')));
+  form.appendChild(field('規格', input('spec', editing ? asset.spec : '')));
+  form.appendChild(field('設備序號', input('serialNo', editing ? asset.serialNo : '')));
+  form.appendChild(field('購入日期', input('purchaseDate', editing ? asset.purchaseDate : '', '2025-07-02 或 114.07.02')));
+  form.appendChild(field('購入金額', input('purchaseAmount', editing ? asset.purchaseAmount : '')));
+  form.appendChild(field('保固到期日', input('warrantyUntil', editing ? asset.warrantyUntil : '')));
+  form.appendChild(field('照片或憑證連結', input('attachmentUrl', editing ? asset.attachmentUrl : '', 'https://')));
+  form.appendChild(field('備註', el('textarea', { name: 'note', text: editing ? asset.note : '' })));
+  var error = el('p', { class: 'error' });
+  form.appendChild(error);
+  form.appendChild(el('div', { class: 'row' }, [
+    el('button', { class: 'btn', type: 'submit', text: editing ? '儲存' : '建立' }),
+    el('button', { class: 'btn-ghost', type: 'button', text: '返回', onclick: function () { history.back(); } })
+  ]));
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    error.textContent = '';
+    try {
+      var data = formValues(form);
+      data.categoryId = await ensureMaster('category', data.categoryId, data.newCategory);
+      data.companyId = await ensureMaster('company', data.companyId, data.newCompany);
+      if (!editing) data.locationId = await ensureMaster('location', data.locationId, data.newLocation);
+      var saved = editing
+        ? await call('apiUpdateAsset', Object.assign({ assetId: asset.assetId }, data))
+        : await call('apiCreateAsset', data);
+      toast(editing ? '已更新基本資料' : '已建立 ' + saved.assetId);
+      go('#/asset/' + saved.assetId);
+    } catch (err) {
+      error.textContent = err.message;
+      submit.disabled = false;
+    }
+  });
+  page(editing ? '編輯 ' + asset.assetId : '新增資產', [], [form]);
+}
+
+function renderImport() {
+  var company = input('defaultCompany', '天長地久');
+  var file = el('input', { type: 'file', accept: '.xlsx,.csv,text/csv' });
+  var csv = el('textarea', { name: 'csv', placeholder: '或把 CSV 貼在這裡' });
+  var previewHost = el('div');
+  var form = el('div', { class: 'card' }, [
+    el('p', { text: '可上傳現有清冊，或貼上固定欄位的 CSV。既有清冊的標題列會自動跳過。地點會變成存放位置，備註 1 和備註 2 會合併，不會被當成保管人。' }),
+    field('既有清冊的所屬公司', company),
+    field('Excel 或 CSV 檔', file),
+    field('CSV 文字', csv),
+    el('div', { class: 'row' }, [
+      el('button', { class: 'btn', type: 'button', text: '預覽', onclick: preview }),
+      el('button', { class: 'btn-ghost', type: 'button', text: '下載範本', onclick: downloadTemplate })
+    ])
+  ]);
+  page('匯入清冊', [], [form, previewHost]);
+
+  async function downloadTemplate() {
+    try {
+      var csvText = await call('apiTemplateCsv');
+      await exportText('資產匯入範本.csv', csvText);
+    } catch (err) { toast(err.message); }
+  }
+
+  async function preview() {
+    try {
+      var payload = { defaultCompany: company.value.trim() || '天長地久', mode: 'auto' };
+      if (file.files && file.files[0]) payload.matrix = await matrixFromFile(file.files[0]);
+      else if (csv.value.trim()) payload.csv = csv.value;
+      else throw new Error('請選擇檔案或貼上 CSV');
+      state.importPayload = payload;
+      state.importReview = await call('apiPreviewImport', payload);
+      drawPreview();
+    } catch (err) { toast(err.message); }
+  }
+
+  function drawPreview() {
+    var review = state.importReview;
+    clear(previewHost);
+    var importable = review.rows.filter(function (row) { return !row.blocked; });
+    var modeLabel = review.mode === 'legacy' ? '既有清冊' : review.mode === 'template' ? '匯入範本' : '無法辨識的欄位';
+    previewHost.appendChild(el('div', { class: 'page-head' }, [
+      el('p', { text: '辨識為' + modeLabel + '。可匯入 ' + importable.length + ' 筆，無法匯入 ' + (review.rows.length - importable.length) + ' 筆。' }),
+      el('button', { class: 'btn', type: 'button', text: '匯入勾選的列', onclick: commit })
+    ]));
+    var body = el('tbody');
+    review.rows.forEach(function (row) {
+      var box = el('input', { type: 'checkbox', 'data-index': String(row.index) });
+      if (!row.blocked) box.checked = true;
+      else box.disabled = true;
+      var record = row.record || {};
+      body.appendChild(el('tr', {}, [
+        el('td', {}, [box]),
+        el('td', { text: String(row.index + 1) }),
+        el('td', { text: record.assetId || '（系統給號）' }),
+        el('td', { text: record.name || '' }),
+        el('td', { text: record.locationName || '' }),
+        el('td', { class: 'error', text: row.errors.join('、') })
+      ]));
+    });
+    previewHost.appendChild(el('div', { class: 'card scroll' }, [el('table', {}, [
+      el('thead', {}, [el('tr', {}, ['', '#', '編號', '名稱', '位置', '檢查'].map(function (label) { return el('th', { text: label }); }))]),
+      body
+    ])]));
+  }
+
+  async function commit() {
+    var indexes = [];
+    previewHost.querySelectorAll('input[type="checkbox"]').forEach(function (box) {
+      if (box.checked) indexes.push(Number(box.getAttribute('data-index')));
+    });
+    if (!indexes.length) { toast('請勾選要匯入的列'); return; }
+    try {
+      var result = await call('apiCommitImport', Object.assign({ indexes: indexes }, state.importPayload));
+      toast('已匯入 ' + result.imported.length + ' 筆' + (result.failed.length ? '，失敗 ' + result.failed.length + ' 筆' : ''));
+      if (result.imported.length) go('#/');
+    } catch (err) { toast(err.message); }
+  }
+}
+
+function exportText(filename, csvText) {
+  var blob = new Blob(['\ufeff' + csvText], { type: 'text/csv;charset=utf-8' });
+  var url = URL.createObjectURL(blob);
+  var link = el('a', { href: url, download: filename });
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function matrixFromFile(file) {
+  return new Promise(function (resolve, reject) {
+    var reader = new FileReader();
+    reader.onerror = function () { reject(new Error('無法讀取檔案')); };
+    reader.onload = function () {
+      var name = file.name.toLowerCase();
+      if (name.endsWith('.csv')) {
+        resolve(parseCsvMatrixLocal(String(reader.result || '')));
+        return;
+      }
+      if (typeof XLSX === 'undefined') {
+        reject(new Error('Excel 解析器沒有載入，請改貼 CSV'));
+        return;
+      }
+      var workbook = XLSX.read(reader.result, { type: 'array' });
+      var sheet = workbook.Sheets[workbook.SheetNames[0]];
+      resolve(XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: false }));
+    };
+    if (file.name.toLowerCase().endsWith('.csv')) reader.readAsText(file, 'utf-8');
+    else reader.readAsArrayBuffer(file);
+  });
+}
+
+function parseCsvMatrixLocal(text) {
+  var src = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  var rows = [];
+  var row = [];
+  var value = '';
+  var quoted = false;
+  for (var i = 0; i < src.length; i++) {
+    var ch = src.charAt(i);
+    if (quoted) {
+      if (ch === '"') {
+        if (src.charAt(i + 1) === '"') { value += '"'; i++; }
+        else quoted = false;
+      } else value += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ',') { row.push(value); value = ''; }
+    else if (ch === '\n') { row.push(value); rows.push(row); row = []; value = ''; }
+    else value += ch;
+  }
+  if (value.length || row.length) { row.push(value); rows.push(row); }
+  return rows;
+}
+
+async function renderApprovals() {
+  var rows = await call('apiListApprovals');
+  state.pendingCount = rows.filter(function (row) { return row.status === 'pending'; }).length;
+  markNav();
+  var host = el('div', { class: 'card scroll' });
+  page('待審核', [], [el('p', { class: 'muted', text: state.access.decideScrap ? '報廢與作廢都保留申請資料。作廢通過時一定要填原因。' : '可以查看處理結果。核准與退回由管理者操作。' }), host]);
+  if (!rows.length) {
+    host.appendChild(el('p', { class: 'empty', text: '目前沒有申請' }));
+    return;
+  }
+  var body = el('tbody');
+  rows.forEach(function (row) {
+    var actions = el('div', { class: 'row' });
+    if (row.status === 'pending' && state.access.decideScrap) {
+      actions.appendChild(el('button', { class: 'btn', type: 'button', text: '核准', onclick: function () { decide(row, 'approved'); } }));
+      actions.appendChild(el('button', { class: 'btn-ghost', type: 'button', text: '退回', onclick: function () { decide(row, 'rejected'); } }));
+    }
+    body.appendChild(el('tr', {}, [
+      el('td', {}, [el('a', { href: '#/asset/' + row.assetId, text: row.assetId + ' ' + row.assetName })]),
+      el('td', { text: row.typeLabel }),
+      el('td', {}, [pill(row.statusLabel, row.status)]),
+      el('td', { text: row.requestReason }),
+      el('td', { text: row.requestedBy + ' ' + formatWhen(row.requestedAt) }),
+      el('td', { text: row.decidedBy ? row.decidedBy + ' ' + formatWhen(row.decidedAt) + (row.decisionReason ? ' · ' + row.decisionReason : '') : '—' }),
+      el('td', {}, [actions])
+    ]));
+  });
+  host.appendChild(el('table', {}, [
+    el('thead', {}, [el('tr', {}, ['資產', '類型', '結果', '申請原因', '申請', '核定', ''].map(function (label) { return el('th', { text: label }); }))]),
+    body
+  ]));
+}
+
+function decide(row, decision) {
+  var label = decision === 'approved' ? '核准' : '退回';
+  openForm(label + row.typeLabel, [
+    el('p', { text: row.assetId + ' ' + row.assetName }),
+    el('p', { text: '申請原因：' + row.requestReason }),
+    field(row.type === 'void' && decision === 'approved' ? '作廢原因（必填）' : '核定說明', el('textarea', { name: 'decisionReason' }))
+  ], label, async function (data) {
+    await call('apiDecideApproval', { approvalId: row.approvalId, decision: decision, decisionReason: data.decisionReason });
+    closeDialog();
+    await refreshSession();
+    toast('已' + label);
+    route();
+  });
+}
+
+async function renderStocktakes() {
+  var rows = await call('apiListStocktakes');
+  var form = el('form', { class: 'card' }, [
+    el('h2', { text: '建立盤點' }),
+    el('div', { class: 'filters' }, [
+      field('公司', selectBox('companyId', optionsFrom('companies', '', '不限'))),
+      field('位置', selectBox('locationId', optionsFrom('locations', '', '不限'))),
+      field('部門', selectBox('departmentId', optionsFrom('departments', '', '不限')))
+    ]),
+    el('p', { class: 'muted', text: '至少選一項。已報廢與已作廢不會進入清單。' }),
+    el('button', { class: 'btn', type: 'submit', text: '建立清單' })
+  ]);
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    try {
+      var created = await call('apiCreateStocktake', formValues(form));
+      toast('已建立，共 ' + created.count + ' 筆');
+      go('#/stocktakes/' + created.stocktakeId);
+    } catch (err) { toast(err.message); }
+  });
+  var host = el('div', { class: 'card scroll' });
+  page('盤點', [], [form, host]);
+  if (!rows.length) {
+    host.appendChild(el('p', { class: 'empty', text: '還沒有盤點' }));
+    return;
+  }
+  var body = el('tbody');
+  rows.forEach(function (row) {
+    body.appendChild(el('tr', { class: 'clickable', onclick: function () { go('#/stocktakes/' + row.stocktakeId); } }, [
+      el('td', { text: row.title }),
+      el('td', {}, [pill(row.statusLabel, row.status === 'confirmed' ? 'approved' : 'pending_scrap')]),
+      el('td', { text: row.marked + ' / ' + row.total }),
+      el('td', { text: formatWhen(row.createdAt) })
+    ]));
+  });
+  host.appendChild(el('table', {}, [
+    el('thead', {}, [el('tr', {}, ['盤點', '狀態', '已標記', '建立時間'].map(function (label) { return el('th', { text: label }); }))]),
+    body
+  ]));
+}
+
+async function renderStocktake(id) {
+  var data = await call('apiGetStocktake', id);
+  var host = el('div', { class: 'card scroll' });
+  var extra = [];
+  if (data.status === 'open') {
+    extra.push(el('button', { class: 'btn', type: 'button', text: '確認差異', onclick: confirmStocktake }));
+  }
+  page(data.title, extra, [
+    el('p', { class: 'muted', text: data.statusLabel + ' · ' + [data.companyName, data.locationName, data.departmentName].filter(Boolean).join(' / ') }),
+    el('p', { text: '差異確認後不會自動改資產。位置或保管人不符時，請打開該資產登記移轉。找不到的資產也不會自動作廢。' }),
+    host
+  ]);
+  if (!data.lines.length) {
+    host.appendChild(el('p', { class: 'empty', text: '這個範圍沒有資產' }));
+    return;
+  }
+  var body = el('tbody');
+  data.lines.forEach(function (line) {
+    var note = input('note', line.note || '');
+    var controls = el('div', { class: 'row' });
+    if (data.status === 'open') {
+      [['match', '相符'], ['mismatch', '不符'], ['missing', '找不到']].forEach(function (item) {
+        controls.appendChild(el('button', {
+          class: line.result === item[0] ? 'btn' : 'btn-ghost',
+          type: 'button',
+          text: item[1],
+          onclick: function () { markLine(line.assetId, item[0], note.value); }
+        }));
+      });
+    } else if (line.result === 'mismatch') {
+      controls.appendChild(el('a', { href: '#/asset/' + line.assetId, text: '登記移轉' }));
+    }
+    body.appendChild(el('tr', {}, [
+      el('td', {}, [el('a', { href: '#/asset/' + line.assetId, text: line.assetId })]),
+      el('td', { text: line.name }),
+      el('td', { text: line.locationName || '—' }),
+      el('td', { text: line.custodianName || '—' }),
+      el('td', {}, [line.result ? pill(line.resultLabel, line.result) : el('span', { class: 'muted', text: '未標記' })]),
+      el('td', {}, [data.status === 'open' ? note : el('span', { text: line.note || '—' })]),
+      el('td', {}, [controls])
+    ]));
+  });
+  host.appendChild(el('table', {}, [
+    el('thead', {}, [el('tr', {}, ['編號', '名稱', '位置', '保管人', '結果', '備註', ''].map(function (label) { return el('th', { text: label }); }))]),
+    body
+  ]));
+
+  async function markLine(assetId, result, noteText) {
+    try {
+      await call('apiMarkStocktakeLine', { stocktakeId: id, assetId: assetId, result: result, note: noteText });
+      route();
+    } catch (err) { toast(err.message); }
+  }
+  async function confirmStocktake() {
+    try {
+      await call('apiConfirmStocktake', { stocktakeId: id });
+      toast('已確認差異，資產資料尚未改動');
+      route();
+    } catch (err) { toast(err.message); }
+  }
+}
+
+async function renderAccounts() {
+  if (!state.access.manageUsers) throw new Error('無權限');
+  var users = await call('apiListUsers');
+  var form = el('form', { class: 'card' }, [
+    el('h2', { text: '新增或更新帳號' }),
+    field('Email', input('email', '')),
+    field('姓名', input('name', '')),
+    field('角色', selectBox('role', [{ value: 'staff', label: '總務' }, { value: 'manager', label: '管理者' }], 'staff')),
+    el('label', { class: 'check' }, [el('input', { type: 'checkbox', name: 'active', checked: 'checked' }), '啟用']),
+    el('button', { class: 'btn', type: 'submit', text: '儲存' })
+  ]);
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    try {
+      await call('apiSaveUser', formValues(form));
+      toast('已儲存帳號');
+      route();
+    } catch (err) { toast(err.message); }
+  });
+  var body = el('tbody');
+  users.forEach(function (user) {
+    body.appendChild(el('tr', {}, [
+      el('td', { text: user.email }),
+      el('td', { text: user.name }),
+      el('td', { text: user.roleLabel }),
+      el('td', { text: user.active === 'true' ? '啟用' : '停用' }),
+      el('td', {}, [el('button', {
+        class: 'btn-ghost', type: 'button', text: '編輯',
+        onclick: function () {
+          form.querySelector('[name="email"]').value = user.email;
+          form.querySelector('[name="name"]').value = user.name;
+          form.querySelector('[name="role"]').value = user.role;
+          form.querySelector('[name="active"]').checked = user.active === 'true';
+        }
+      })])
+    ]));
+  });
+  page('帳號', [], [
+    form,
+    el('div', { class: 'card scroll' }, [el('table', {}, [
+      el('thead', {}, [el('tr', {}, ['Email', '姓名', '角色', '狀態', ''].map(function (label) { return el('th', { text: label }); }))]),
+      body
+    ])])
+  ]);
+}
+
+async function renderMasters() {
+  await refreshSession();
+  var wrap = el('div', { class: 'masters' });
+  [
+    ['companies', 'company', '公司', false],
+    ['categories', 'category', '類別', false],
+    ['locations', 'location', '位置', false],
+    ['departments', 'department', '部門', true]
+  ].forEach(function (spec) {
+    wrap.appendChild(masterCard(spec[0], spec[1], spec[2], spec[3]));
+  });
+  page('主檔', [], [el('p', { class: 'muted', text: '總務可以新增公司、類別、部門和位置。停用只限管理者。' }), wrap]);
+}
+
+function masterCard(collection, type, label, withCompany) {
+  var form = el('form', { class: 'card' });
+  form.appendChild(el('h2', { text: label }));
+  form.appendChild(field('名稱', input('name', '')));
+  if (withCompany) form.appendChild(field('所屬公司', selectBox('companyId', optionsFrom('companies', '', '不指定'))));
+  form.appendChild(el('button', { class: 'btn', type: 'submit', text: '新增' }));
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    try {
+      await call('apiSaveMaster', Object.assign({ type: type }, formValues(form)));
+      toast('已新增' + label);
+      route();
+    } catch (err) { toast(err.message); }
+  });
+  var list = el('div');
+  (state.masters[collection] || []).forEach(function (item) {
+    var line = el('div', { class: 'row' }, [
+      el('span', { text: item.name + (item.active === 'true' ? '' : '（停用）') }),
+      withCompany ? el('span', { class: 'muted', text: masterName('companies', item.companyId) }) : null
+    ]);
+    if (state.access.disableMaster && item.active === 'true') {
+      line.appendChild(el('button', {
+        class: 'btn-ghost', type: 'button', text: '停用',
+        onclick: async function () {
+          try {
+            await call('apiSaveMaster', { type: type, id: item.id, name: item.name, companyId: item.companyId, active: false });
+            toast('已停用');
+            route();
+          } catch (err) { toast(err.message); }
+        }
+      }));
+    }
+    list.appendChild(line);
+  });
+  form.appendChild(list);
+  return form;
+}
+
+document.addEventListener('keydown', function (event) {
+  if (event.key === 'Escape') closeDialog();
+});
+
+boot();
+</script>

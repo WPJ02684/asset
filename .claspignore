@@ -1,0 +1,7 @@
+node_modules/**
+dev/**
+test/**
+**/*.xlsx
+.git/**
+package.json
+.clasp.json
